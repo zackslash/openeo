@@ -79,14 +79,12 @@ jobs:
             fi
           done
       - name: Upload images and checksums to release
-        env:
-          RELEASE_TAG: ${{ env.RELEASE_TAG }}
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            /tmp/openeo_${RELEASE_TAG}.img.xz
-            /tmp/openeo_${RELEASE_TAG}.img.xz.sha256
+            /tmp/openeo_${{ env.RELEASE_TAG }}.img.xz
+            /tmp/openeo_${{ env.RELEASE_TAG }}.img.xz.sha256
             /tmp/openeo_latest.img.xz
             /tmp/openeo_latest.img.xz.sha256
       - name: Update README badge with latest version
