@@ -2,4 +2,4 @@
 
 date
 echo "Updating OpenEO"
-curl -sSL https://github.com/minceheid/openeo/raw/refs/heads/main/openeo_download.py | python3 -
+curl -sSL https://github.com/zackslash/openeo/raw/refs/heads/main/openeo_download.py | python3 -

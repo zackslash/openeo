@@ -22,7 +22,7 @@ _LOGGER = logging.getLogger(__name__)
 #################################################################################
 class checkversionClassPlugin(PluginSuperClass):
     PRETTY_NAME = "CheckVersion"
-    GITHUB_REPO = "minceheid/openeo"
+    GITHUB_REPO = "zackslash/openeo"
 
     CORE_PLUGIN = True  
     pollfrequency = 12 * 60 * 24 * 7  # Check version once a week 
