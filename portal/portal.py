@@ -14,7 +14,6 @@ import subprocess
 import socket
 import fcntl,struct,re
 from urllib.parse import parse_qs
-import wifi_pinning
 
 
 PORT = 81
@@ -24,11 +23,6 @@ WIFI_INTERFACE = "wlan0"
 DRYRUN=False
 SSH_DIR="/home/pi/.ssh"
 auth_keys_file = os.path.join(SSH_DIR, "authorized_keys")
-
-
-def redact(text):
-    """Mask Wi-Fi passwords in a log line (the setup page sends them in the query string)."""
-    return re.sub(r'(password=)[^&\s"]*', r"\1***", text, flags=re.IGNORECASE)
 
 
 shutdown_event = threading.Event()
@@ -58,7 +52,6 @@ def api_get_wifi(params):
     data["INTERNET"]=can_access_internet()
     data["SSH"]=get_ssh_public_key()
     data["IP"]=get_ip_address(WIFI_INTERFACE)
-    data["PINNED"]=wifi_pinning.get_pin(wifi_pinning.make_runner(sudo=True))
     return data
 
 
@@ -73,14 +66,12 @@ def api_set_wifi(params):
     if not is_valid_password(password):
         return({"error": "Invalid Password"})
 
-    connected, message, pinned_bssid, pinned_signal = setup_wifi_connection(ssid, password)
+    connected, message = setup_wifi_connection(ssid, password)
 
     return({
         "connected_to_wifi": connected,
         "nmcli_message": message,
-        "internet_access": can_access_internet(),
-        "pinned_bssid": pinned_bssid,
-        "pinned_signal": pinned_signal
+        "internet_access": can_access_internet()
     })
 
 
@@ -276,95 +267,44 @@ def is_valid_password(password):
         re.match(r"^[\x21-\x7E]+$", password)  # Printable ASCII without spaces
     )
 
-def setup_wifi_connection(ssid, password, run=None, sleep=time.sleep):
-    """Create the custom-wifi profile and connect. On a multi-AP network, pin the strongest
-    BSSID, and keep the pin only if the connection and the gateway health check succeed.
-    Returns (success, message, pinned_bssid, pinned_signal)."""
-    if DRYRUN:
-        print(f"setup_wifi_connection {ssid} - dryrun - not executed\n")
-        return False, "dryrun - not executed", None, None
-
-    if run is None:
-        run = wifi_pinning.make_runner(sudo=True)
-
-    def connect():
-        # Refresh the lock first: a slow connect must not let it look stale to the watchdog
-        run(['touch', wifi_pinning.SETUP_LOCK])
-        return wifi_pinning.con_up(run)
-
-    # The watchdog stands down while this lock exists
-    run(['touch', wifi_pinning.SETUP_LOCK])
+def setup_wifi_connection(ssid, password):
     try:
+        if DRYRUN:
+            print(f"setup_wifi_connection {ssid} {password} - dryrun - not executed\n")
+            return 0
+        
         # Delete any existing connection with this name
-        run(['nmcli', 'connection', 'delete', CONNECTION_NAME])
+        subprocess.run(['sudo','nmcli', 'connection', 'delete', CONNECTION_NAME],
+                       check=False)
 
         # Add new connection profile
-        result = run([
-            'nmcli', 'connection', 'add',
+        subprocess.run([
+            'sudo','nmcli', 'connection', 'add',
             'type', 'wifi',
             'ifname', WIFI_INTERFACE,
             'con-name', CONNECTION_NAME,
             'ssid', ssid
-        ])
-        if result.returncode != 0:
-            return False, f"nmcli error: {result.stderr.strip()}", None, None
+        ], check=True)
 
-        # The watchdog keeps re-pinning only profiles named in this marker, even after a reboot
-        uuid = wifi_pinning.profile_uuid(run)
-        if not uuid or not wifi_pinning.save_pin_marker(run, uuid):
-            print(wifi_pinning.format_event("PIN_MARKER_FAILED", {"uuid": uuid}), flush=True)
-
-        # Set security and password. psk-flags 0 stores the PSK in the profile,
-        # so NM never needs a secret agent for it
-        result = run([
-            'nmcli', 'connection', 'modify', CONNECTION_NAME,
+        # Set security and password
+        subprocess.run([
+            'sudo','nmcli', 'connection', 'modify', CONNECTION_NAME,
             'wifi-sec.key-mgmt', 'wpa-psk',
-            'wifi-sec.psk', password,
-            'wifi-sec.psk-flags', '0'
-        ])
-        if result.returncode != 0:
-            return False, f"nmcli error: {result.stderr.strip()}", None, None
-
-        # Pin the strongest node if several share this SSID
-        selection = wifi_pinning.choose_pin(run, ssid, sleep)
-        pinned = selection.bssid if selection.bssid and wifi_pinning.set_pin(run, selection.bssid) else None
+            'wifi-sec.psk', password
+        ], check=True)
 
         # Bring up the connection
-        result = connect()
-
-        if pinned and result.returncode != 0:
-            # The pinned node may have rejected us. Never leave the profile pinned to it
-            print(wifi_pinning.format_event("PIN_REJECTED", {
-                "bssid": pinned, "signal": selection.signal, "source": "setup"}), flush=True)
-            wifi_pinning.clear_pin(run)
-            pinned = None
-            result = connect()
-        elif pinned:
-            health = wifi_pinning.health_check(run)
-            loss = None if health.skipped else f"{health.loss}%"
-            if health.passed:
-                print(wifi_pinning.format_event("PIN", {
-                    "bssid": pinned, "signal": selection.signal, "runner_up": selection.runner_up,
-                    "samples": selection.samples, "loss": loss, **wifi_pinning.station_info(run)}), flush=True)
-            else:
-                print(wifi_pinning.format_event("PIN_REJECTED", {
-                    "bssid": pinned, "signal": selection.signal, "loss": loss, "source": "setup"}), flush=True)
-                wifi_pinning.clear_pin(run)
-                pinned = None
-                result = connect()
+        result = subprocess.run([
+            'sudo','nmcli', 'connection', 'up', CONNECTION_NAME
+        ], capture_output=True, text=True)
 
         success = result.returncode == 0
-        message = result.stdout.strip() if success else result.stderr.strip()
-        if success and pinned:
-            return True, message, pinned, selection.signal
-        return success, message, None, None
+        return success, result.stdout.strip() if success else result.stderr.strip()
 
+    except subprocess.CalledProcessError as e:
+        return False, f"nmcli error: {e.stderr.strip() if e.stderr else str(e)}"
     except Exception as e:
-        return False, f"Exception: {str(e)}", None, None
-    finally:
-        # Mark when setup ended, so the watchdog doesn't count its reconnects as drops
-        run(['touch', wifi_pinning.SETUP_DONE])
-        run(['rm', '-f', wifi_pinning.SETUP_LOCK])
+        return False, f"Exception: {str(e)}"
     
 def is_valid_key(key):
     return (
@@ -445,9 +385,8 @@ class APIServerHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(500, str(e))
 
     def log_message(self, fmt, *args):
-        sys.stdout.write(redact("%s - %s\n" %
-                                (self.client_address[0], fmt % args)))
-        sys.stdout.flush()
+        sys.stdout.write("%s - %s\n" %
+                         (self.client_address[0], fmt % args))
 
 
 # =========================

@@ -18,7 +18,6 @@ Configuration example:
 """
 #################################################################################
 
-import datetime
 import logging
 import json
 import time
@@ -26,8 +25,6 @@ import threading
 from lib.PluginSuperClass import PluginSuperClass
 import globalState
 import util
-from lib import wifi_status
-from lib import tariffrate
 
 try:
     import paho.mqtt.client as mqtt
@@ -38,36 +35,6 @@ except ImportError:
 
 # logging for use in this module
 _LOGGER = logging.getLogger(__name__)
-
-# paho's own log (keepalive pings, socket errors, retries) goes to a child logger.
-# Only its warnings and errors are kept. To see every keepalive ping, set this to
-# logging.DEBUG: the root logger runs at INFO, so the child's level must be set here.
-PAHO_LOG_LEVEL = logging.WARNING
-_PAHO_LOGGER = _LOGGER.getChild("paho")
-_PAHO_LOGGER.setLevel(PAHO_LOG_LEVEL)
-
-# During an outage, log the first few failed reconnects one by one, then one
-# "still down" line per interval until it reconnects.
-CONNECT_FAILS_LOGGED = 5
-STILL_DOWN_LOG_INTERVAL = 30 * 60  # seconds
-
-
-def _fmt_duration(seconds):
-    """42 -> '42s', 282 -> '4m42s', 7980 -> '2h13m'"""
-    s = int(seconds)
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m{s % 60:02d}s"
-    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
-
-
-def _reason_text(reason_code):
-    """'reason="Keep alive timeout" (code 141)' for a paho ReasonCode; never raises."""
-    try:
-        return f'reason="{reason_code.getName()}" (code {reason_code.value})'
-    except Exception:
-        return f"reason={reason_code!r}"
 
 #################################################################################
 class homeassistantClassPlugin(PluginSuperClass):
@@ -93,14 +60,6 @@ class homeassistantClassPlugin(PluginSuperClass):
         self.discovery_sent = False
         self._published_schedule_count = 0
         self._published_solar_schedule_count = 0
-        # Connection bookkeeping for the log (time.monotonic() seconds)
-        self._up_since = None
-        self._down_since = None
-        self._failed_attempts = 0
-        self._failed_publishes = 0
-        self._outage_events = 0      # failures logged or suppressed in this outage
-        self._still_down_logged = 0  # "still down" lines written in this outage
-        self._tariff_warned_units = set()
         super().__init__(configParam)
         
         if not MQTT_AVAILABLE:
@@ -113,22 +72,8 @@ class homeassistantClassPlugin(PluginSuperClass):
     def _setup_mqtt(self):
         """Initialize MQTT client and connect to broker"""
         try:
-            # A stable client_id lets the broker take over our old session the moment we
-            # reconnect. With paho's default empty id each reconnect is a new client, so the
-            # old session lingers until its keepalive expires (1.5x) and its retained
-            # "offline" will then overwrites the "online" we just published, leaving every
-            # HA entity unavailable while we carry on publishing state.
-            client_id = f"openeo-{self.get_config('device_id')}"
-            if hasattr(mqtt, "CallbackAPIVersion"):
-                self.mqtt_client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
-                on_connect, on_disconnect = self._on_connect, self._on_disconnect
-            else:
-                # paho-mqtt 1.x (Debian bookworm and older): v1 callbacks, adapted to the v2 signatures.
-                self.mqtt_client = mqtt.Client(client_id=client_id)
-                on_connect = lambda c, u, flags, rc: self._on_connect(c, u, flags, rc, None)
-                on_disconnect = lambda c, u, rc: self._on_disconnect(c, u, None, rc, None)
-            self.mqtt_client.enable_logger(_PAHO_LOGGER)
-
+            self.mqtt_client = mqtt.Client()
+            
             # Set authentication if provided
             username = self.get_config("mqtt_username")
             password = self.get_config("mqtt_password")
@@ -136,9 +81,8 @@ class homeassistantClassPlugin(PluginSuperClass):
                 self.mqtt_client.username_pw_set(username, password)
             
             # Set callbacks
-            self.mqtt_client.on_connect = on_connect
-            self.mqtt_client.on_disconnect = on_disconnect
-            self.mqtt_client.on_connect_fail = self._on_connect_fail  # paho >= 1.6
+            self.mqtt_client.on_connect = self._on_connect
+            self.mqtt_client.on_disconnect = self._on_disconnect
             self.mqtt_client.on_message = self._on_message
 
             self.mqtt_client.will_set(
@@ -159,127 +103,33 @@ class homeassistantClassPlugin(PluginSuperClass):
         except Exception as e:
             _LOGGER.error(f"Failed to setup MQTT connection: {e}")
     
-    def _broker(self):
-        return f"{self.get_config('mqtt_host')}:{self.get_config('mqtt_port')}"
-
-    def _start_outage(self, now):
-        """Note when the link went down; a second callback for the same drop keeps the first time."""
-        if self._down_since is None:
-            self._down_since = now
-
-    def _log_connected(self, now):
-        """Log a successful connect, with the outage summary when it ends one, and reset the counters."""
-        try:
-            if self._down_since is None:
-                _LOGGER.info(f"MQTT connected to {self._broker()}")
-            else:
-                _LOGGER.info(
-                    f"MQTT connected to {self._broker()} after {_fmt_duration(now - self._down_since)} down, "
-                    f"{self._failed_attempts + 1} attempt(s), "
-                    f"{self._failed_publishes} state publish(es) failed while down")
-        except Exception:
-            _LOGGER.exception("Failed to log MQTT connect")
-        self._up_since = now
-        self._down_since = None
-        self._failed_attempts = 0
-        self._failed_publishes = 0
-        self._outage_events = 0
-        self._still_down_logged = 0
-
-    def _on_connect(self, client, userdata, connect_flags, reason_code, properties):
+    def _on_connect(self, client, userdata, flags, rc):
         """Callback for MQTT connection"""
-        now = time.monotonic()
-        if not getattr(reason_code, "is_failure", reason_code != 0):
+        if rc == 0:
             self.connected = True
-            globalState.stateDict["eo_mqtt_connected"] = True
-            self._log_connected(now)
-            # An exception here would kill paho's network thread and stop reconnects for good.
-            try:
-                # Subscribe before announcing "online": HA's tariff blueprint answers "online" with
-                # the rate at once, and the rate is not retained, so it would be lost otherwise.
-                self._subscribe_to_commands()
-                self.mqtt_client.publish(
-                    self._get_availability_topic(),
-                    payload="online",
-                    qos=1,
-                    retain=True,
-                )
-                # Send discovery messages after connection
-                threading.Thread(target=self._send_discovery, daemon=True).start()
-            except Exception:
-                _LOGGER.exception("Failed to finish MQTT connect setup")
+            _LOGGER.info("Connected to MQTT broker")
+            self.mqtt_client.publish(
+                self._get_availability_topic(),
+                payload="online",
+                qos=1,
+                retain=True,
+            )
+            # Subscribe to command topics
+            self._subscribe_to_commands()
+            # Send discovery messages after connection
+            threading.Thread(target=self._send_discovery, daemon=True).start()
         else:
-            try:
-                self._start_outage(now)
-                self._failed_attempts += 1
-                _LOGGER.error(f"MQTT broker {self._broker()} refused connection: {_reason_text(reason_code)}")
-            except Exception:
-                _LOGGER.exception("Failed to log MQTT connection refusal")
-
-    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+            _LOGGER.error(f"Failed to connect to MQTT broker, return code {rc}")
+    
+    def _on_disconnect(self, client, userdata, rc):
         """Callback for MQTT disconnection"""
         self.connected = False
         self.discovery_sent = False
-        # The last rate is kept: the stale timer decides when it is too old to use, so a brief
-        # broker blip does not drop costing to the schedule rate.
-        globalState.stateDict["eo_mqtt_connected"] = False
-        # HA's birth message is not retained, so its status is unknown until the next one.
-        globalState.stateDict["eo_ha_online"] = None
-        try:
-            if reason_code == 0:
-                _LOGGER.info("Disconnected from MQTT broker")
-                return
-            now = time.monotonic()
-            from_broker = "yes" if getattr(disconnect_flags, "is_disconnect_packet_from_server", False) else "no"
-            if self._down_since is not None:
-                # Already down: a doubled callback, or a reconnect attempt that died before CONNACK.
-                link = f"up_for=none down_for={_fmt_duration(now - self._down_since)}"
-            elif self._up_since is None:
-                link = "up_for=unknown"
-            else:
-                link = f"up_for={_fmt_duration(now - self._up_since)}"
-            if from_broker == "no" and getattr(reason_code, "value", None) == 128:
-                # paho v2 reports a dropped socket as 128 "Unspecified error"; nothing came from the broker.
-                reason = 'reason="Connection lost"'
-            else:
-                reason = _reason_text(reason_code)
-            message = f"MQTT disconnected: {reason} from_broker={from_broker} broker={self._broker()} {link}"
-            if self._down_since is None:
-                self._start_outage(now)
-                _LOGGER.warning(message)
-            else:
-                self._log_outage_event(now, message)
-        except Exception:
-            _LOGGER.exception("Failed to log MQTT disconnect")
-
-    def _on_connect_fail(self, client, userdata):
-        """Callback for a failed connection attempt (paho retries on its own)"""
-        try:
-            now = time.monotonic()
-            self._start_outage(now)
-            self._failed_attempts += 1
-            self._log_outage_event(now, f"MQTT connect attempt {self._failed_attempts} failed, "
-                                        f"down for {_fmt_duration(now - self._down_since)}")
-        except Exception:
-            _LOGGER.exception("Failed to log MQTT connect failure")
-
-    def _log_outage_event(self, now, message):
-        """Log a failure during an outage: the first few one by one, then a 'still down' line per interval.
-
-        paho keeps retrying every 2 minutes at most, which would be ~720 lines a day in a long outage.
-        """
-        self._outage_events += 1
-        if self._outage_events < CONNECT_FAILS_LOGGED:
-            _LOGGER.warning(message)
-        elif self._outage_events == CONNECT_FAILS_LOGGED:
-            _LOGGER.warning(f"{message}; further failures summarised every {_fmt_duration(STILL_DOWN_LOG_INTERVAL)}")
+        if rc != 0:
+            _LOGGER.warning("Unexpected MQTT disconnection")
         else:
-            down_for = now - self._down_since
-            if down_for >= STILL_DOWN_LOG_INTERVAL * (self._still_down_logged + 1):
-                self._still_down_logged = int(down_for // STILL_DOWN_LOG_INTERVAL)
-                _LOGGER.warning(f"MQTT still down after {_fmt_duration(down_for)}, "
-                                f"{self._failed_attempts} failed attempt(s)")
-
+            _LOGGER.info("Disconnected from MQTT broker")
+    
     def _subscribe_to_commands(self):
         """Subscribe to MQTT command topics for control"""
         if not self.connected:
@@ -293,9 +143,6 @@ class homeassistantClassPlugin(PluginSuperClass):
             f"openeo/{device_id}/command/schedule/#",
             f"openeo/{device_id}/command/solar_schedule/#",
             f"openeo/{device_id}/command/solar_enable/set",
-            f"openeo/{device_id}/command/ha_rate_enabled/set",
-            f"openeo/{device_id}/command/tariff_rate/set",
-            f"{self.get_config('mqtt_discovery_prefix')}/status",
         ]
         
         for topic in command_topics:
@@ -312,23 +159,6 @@ class homeassistantClassPlugin(PluginSuperClass):
             payload = msg.payload.decode('utf-8').strip()
             device_id = self.get_config("device_id")
             
-            prefix = self.get_config("mqtt_discovery_prefix")
-
-            # Logged at INFO so the incoming rate can be checked in the journal. The payload is
-            # truncated because the topic is writable by anything with broker credentials.
-            if topic == f"openeo/{device_id}/command/tariff_rate/set":
-                _LOGGER.info(f"Received tariff rate on {topic}: {payload[:64]!r}")
-                tariffrate.apply_rate_message(
-                    payload, time.time(), globalState.stateDict,
-                    self._tariff_warned_units, self._tariff_log)
-                return
-            if topic == f"{prefix}/status":
-                _LOGGER.info(f"Received HA status on {topic}: {payload[:64]!r}")
-                status = payload.lower()
-                if status in ("online", "offline"):
-                    globalState.stateDict["eo_ha_online"] = (status == "online")
-                return
-
             _LOGGER.info(f"Received command on {topic}: {payload}")
             
             if topic == f"openeo/{device_id}/command/switch/set":
@@ -345,25 +175,12 @@ class homeassistantClassPlugin(PluginSuperClass):
                 enabled = payload.lower() in ["on", "true", "1"]
                 globalState.configDB.set("loadmanagement", "solar_enable", enabled)
                 self._publish_state()
-            elif topic == f"openeo/{device_id}/command/ha_rate_enabled/set":
-                enabled = payload.lower() in ["on", "true", "1"]
-                globalState.configDB.set("chargersession", "ha_rate_enabled", enabled)
-                self._publish_state()
             else:
                 _LOGGER.warning(f"Unknown command topic: {topic}")
                 
         except Exception as e:
             _LOGGER.error(f"Error processing MQTT command: {e}")
     
-    @staticmethod
-    def _tariff_log(level, message):
-        """Log to the journal and to System Logs (App Events)."""
-        _LOGGER.log(level, message)
-        try:
-            globalState.configDB.logwrite(message)
-        except Exception as e:
-            _LOGGER.debug(f"Could not write tariff message to app events: {e}")
-
     def _handle_switch_command(self, payload):
         """Handle switch on/off commands"""
         try:
@@ -733,41 +550,8 @@ class homeassistantClassPlugin(PluginSuperClass):
                 "value_template": "{{ value_json.session_cost | round(2)}}",
                 "unit_of_measurement": "GBP",
                 "device_class": "monetary",
-                "state_class": "total",
-                "last_reset_value_template": "{{ value_json.session_cost_reset }}",
+                "state_class": "total_increasing",
                 "icon": "mdi:currency-gbp"
-            },
-            {
-                "component": "sensor",
-                "object_id": "current_rate",
-                "name": "Current Rate",
-                "state_topic": f"openeo/{device_id}/state",
-                "value_template": "{{ value_json.current_rate }}",
-                "unit_of_measurement": "GBP/kWh",
-                "state_class": "measurement",
-                "icon": "mdi:cash"
-            },
-            {
-                "component": "sensor",
-                "object_id": "rate_source",
-                "name": "Rate Source",
-                "state_topic": f"openeo/{device_id}/state",
-                "value_template": "{{ value_json.rate_source }}",
-                "icon": "mdi:swap-horizontal",
-                "json_attributes_topic": f"openeo/{device_id}/state",
-                "json_attributes_template": "{{ {'reason': value_json.rate_reason} | tojson }}"
-            },
-            {
-                "component": "sensor",
-                "object_id": "ha_rate_received",
-                "name": "HA Rate Received",
-                "state_topic": f"openeo/{device_id}/state",
-                "value_template": "{{ value_json.ha_rate_received }}",
-                "unit_of_measurement": "GBP/kWh",
-                "state_class": "measurement",
-                "icon": "mdi:cash-check",
-                "json_attributes_topic": f"openeo/{device_id}/state",
-                "json_attributes_template": "{{ {'received_at': value_json.ha_rate_received_at} | tojson }}"
             },
         ]
         
@@ -975,20 +759,6 @@ class homeassistantClassPlugin(PluginSuperClass):
                 "device_class": "switch"
             },
             {
-                "component": "switch",
-                "object_id": "ha_rate_enabled",
-                "name": "Use Live Rate",
-                "state_topic": f"openeo/{device_id}/state",
-                "command_topic": f"openeo/{device_id}/command/ha_rate_enabled/set",
-                "value_template": "{{ 'ON' if value_json.ha_rate_enabled else 'OFF' }}",
-                "payload_on": "ON",
-                "payload_off": "OFF",
-                "state_on": "ON",
-                "state_off": "OFF",
-                "icon": "mdi:cash-sync",
-                "device_class": "switch"
-            },
-            {
                 "component": "button",
                 "object_id": "solar_schedule_add",
                 "name": "Add Solar Schedule",
@@ -1006,8 +776,6 @@ class homeassistantClassPlugin(PluginSuperClass):
             },
         ]
 
-        sensors += wifi_status.ha_entities(f"openeo/{device_id}/state")
-
         # Combine sensors and control entities for discovery
         all_entities = sensors + control_entities + schedule_entities + solar_schedule_entities
         
@@ -1023,9 +791,8 @@ class homeassistantClassPlugin(PluginSuperClass):
 
             # Add optional fields if present
             for field in ["value_template", "unit_of_measurement", "device_class", "state_class",
-                         "last_reset_value_template", "icon", "payload_on", "payload_off", "payload_press", "state_on", "state_off",
-                         "command_topic", "min", "max", "step", "options",
-                         "json_attributes_topic", "json_attributes_template"]:
+                         "icon", "payload_on", "payload_off", "payload_press", "state_on", "state_off",
+                         "command_topic", "min", "max", "step", "options"]:
                 if field in entity:
                     config[field] = entity[field]
 
@@ -1086,7 +853,6 @@ class homeassistantClassPlugin(PluginSuperClass):
     def _publish_state(self):
         """Publish current state to MQTT"""
         if not self.connected:
-            self._failed_publishes += 1  # reported in the reconnect summary
             return
         
         # Determine vehicle connection and charging status from charger state
@@ -1101,8 +867,6 @@ class homeassistantClassPlugin(PluginSuperClass):
         charging_active = charger_state_id in [11, 12, 13, 14]
         
         
-        ha_rate = globalState.stateDict.get("eo_ha_rate")
-
         state_payload = {
             "charger_state": charger_state,
             "charger_state_id": charger_state_id,
@@ -1128,14 +892,6 @@ class homeassistantClassPlugin(PluginSuperClass):
             "openeo_latest_version": globalState.stateDict.get("openeo_latest_version", "unknown"),
             "session_kwh":globalState.stateDict.get("eo_session_kwh", 0.0),
             "session_cost":globalState.stateDict.get("eo_session_cost", 0.0),
-            "session_cost_reset":globalState.stateDict.get("eo_session_cost_reset"),
-            "current_rate":globalState.stateDict.get("eo_session_current_tariff", 0.0),
-            "rate_source":globalState.stateDict.get("eo_tariff_rate_source", "schedule"),
-            "rate_reason":globalState.stateDict.get("eo_tariff_rate_reason", ""),
-            "ha_rate_enabled": self._bool_config("chargersession", "ha_rate_enabled"),
-            "ha_rate_received": ha_rate.get("value") if ha_rate else None,
-            "ha_rate_received_at": (datetime.datetime.fromtimestamp(ha_rate["received_at"]).astimezone().isoformat(timespec="seconds")
-                                    if ha_rate and ha_rate.get("received_at") is not None else None),
             "timestamp": int(time.time())
         }
         
@@ -1149,17 +905,12 @@ class homeassistantClassPlugin(PluginSuperClass):
             state_payload[f"solar_schedule_{n}_end"] = s.get("end", "2359")
             state_payload[f"solar_schedule_{n}_amps"] = s.get("amps", 0)
 
-        state_payload.update(wifi_status.ha_payload(globalState.stateDict))
-
         device_id = self.get_config("device_id")
         topic = f"openeo/{device_id}/state"
         payload = json.dumps(state_payload)
         
         try:
-            info = self.mqtt_client.publish(topic, payload, retain=True)
-            if info.rc != mqtt.MQTT_ERR_SUCCESS:
-                # Not logged one by one; reported in the reconnect summary.
-                self._failed_publishes += 1
+            self.mqtt_client.publish(topic, payload, retain=True)
             _LOGGER.debug("Published state to MQTT")
         except Exception as e:
             _LOGGER.error(f"Failed to publish state: {e}")
@@ -1191,14 +942,14 @@ class homeassistantClassPlugin(PluginSuperClass):
         return 0
     
     def get_user_settings(self):
-        return [{"type": "textinput", "name": "mqtt_host", "label": "MQTT Broker Host", "default":self.pluginConfig.get("mqtt_host",""), "note":"Hostname or IP address of the MQTT broker that Home Assistant is connected to, for example the Mosquitto add-on on your Home Assistant server."},
-                {"type": "textinput", "name": "mqtt_port", "label": "MQTT Broker Port", "default":self.pluginConfig.get("mqtt_port",""), "note":"The port the broker accepts MQTT connections on, normally 1883. Encrypted (TLS) connections, usually on port 8883, are not supported."},
-                {"type": "textinput", "name": "mqtt_username",  "default":self.pluginConfig.get("mqtt_username",""), "label": "MQTT Username (optional)", "note":"Username for the MQTT broker. Leave blank if your broker accepts connections without a login. With the Home Assistant Mosquitto add-on, use a Home Assistant user or a login set in the add-on's configuration."},
-                {"type": "textinput", "name": "mqtt_password",  "default":self.pluginConfig.get("mqtt_password",""), "label": "MQTT Password (optional)", "note":"Password for the MQTT username above. Leave blank if you have not set a username."},
-                {"type": "textinput", "name": "mqtt_discovery_prefix", "label": "HA Discovery Prefix", "default":self.pluginConfig.get("mqtt_discovery_prefix",""), "note":"The MQTT topic prefix Home Assistant watches to discover new devices. Leave this as homeassistant unless you have changed the discovery prefix in Home Assistant's MQTT integration."},
-                {"type": "textinput", "name": "device_name", "label": "Device Name in HA", "default":self.pluginConfig.get("device_name",""), "note":"The name Home Assistant shows for this charger. Home Assistant also uses it to name the charger's entities when they are first created. Renaming it later does not change existing entity IDs."},
-                {"type": "textinput", "name": "device_id", "label": "Device ID", "default":self.pluginConfig.get("device_id",""), "pattern":'([A-Za-z0-9_])+', "note":"Identifies this charger in its MQTT topics and to Home Assistant. Each charger connected to the same broker needs a different Device ID. Letters, numbers and underscores only. Changing it creates a new device in Home Assistant."},
-                {"type": "slider", "name": "publish_interval", "label": "Publish Interval (seconds)",  "default":self.pluginConfig.get("publish_interval","300"), "range": [5,3600], "step":5, "value_unit":"s", "note":"How often the charger's status (charging state, current, power and energy) is sent to Home Assistant. A shorter interval keeps Home Assistant more up to date but sends more MQTT messages."}
+        return [{"type": "textinput", "name": "mqtt_host", "label": "MQTT Broker Host", "default":self.pluginConfig.get("mqtt_host",""), "note":"MQTT Broker Host."},
+                {"type": "textinput", "name": "mqtt_port", "label": "MQTT Broker Port", "default":self.pluginConfig.get("mqtt_port",""), "note":"MQTT Broker Port."},
+                {"type": "textinput", "name": "mqtt_username",  "default":self.pluginConfig.get("mqtt_username",""), "label": "MQTT Username (optional)"},
+                {"type": "textinput", "name": "mqtt_password",  "default":self.pluginConfig.get("mqtt_password",""), "label": "MQTT Password (optional)"},
+                {"type": "textinput", "name": "mqtt_discovery_prefix", "label": "HA Discovery Prefix", "default":self.pluginConfig.get("mqtt_discovery_prefix","")},
+                {"type": "textinput", "name": "device_name", "label": "Device Name in HA", "default":self.pluginConfig.get("device_name","")},
+                {"type": "textinput", "name": "device_id", "label": "Device ID", "default":self.pluginConfig.get("device_id","")},
+                {"type": "slider", "name": "publish_interval", "label": "Publish Interval (seconds)",  "default":self.pluginConfig.get("publish_interval","300"), "range": [5,3600], "step":5, "value_unit":"s"}
                 ];
 
     
