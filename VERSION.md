@@ -1,1 +1,1 @@
-Latest release: v0.9.5
+Latest release: v0.9.6
